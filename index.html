@@ -10,6 +10,7 @@
     main { max-width: 40rem; margin: auto; padding: 2rem 1rem; }
     h1 { margin: 0 0 1.25rem; font-size: clamp(1.75rem, 6vw, 2.5rem); }
     h2 { margin: 0 0 .75rem; font-size: 1.25rem; }
+    #patient-heading { font-size: clamp(1.5rem, 5vw, 2rem); overflow-wrap: anywhere; }
     .card { padding: 1rem; margin-bottom: 1rem; background: white; border: 1px solid #c8d6db; border-radius: .75rem; }
     dl { margin: 0; }
     dl > div { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); gap: .5rem; padding: .65rem 0; }
@@ -39,7 +40,6 @@
       <section class="card" aria-labelledby="patient-heading">
         <h2 id="patient-heading">Patient identity</h2>
         <dl>
-          <div><dt>Name</dt><dd id="name"></dd></div>
           <div><dt>Gender</dt><dd id="gender"></dd></div>
           <div><dt>Birth date</dt><dd id="birth-date"></dd></div>
           <div><dt>Age</dt><dd id="age"></dd></div>
@@ -47,7 +47,7 @@
       </section>
 
       <section class="card" aria-labelledby="results-heading">
-        <h2 id="results-heading">Recent results</h2>
+        <h2 id="results-heading">Latest available results</h2>
         <p id="results-status" role="status"></p>
         <p id="results-error" class="error" role="alert"></p>
         <dl id="results" hidden>
@@ -139,9 +139,10 @@
 
     // Show the Patient resource's name, gender and birth date, plus calculated age.
     function showIdentity(patient) {
-      document.getElementById("name").textContent = formatName(patient);
-      document.getElementById("gender").textContent = patient.gender || missing;
-      document.getElementById("birth-date").textContent = patient.birthDate || missing;
+      document.getElementById("patient-heading").textContent = formatName(patient);
+      const gender = patient.gender;
+      document.getElementById("gender").textContent = gender ? gender[0].toUpperCase() + gender.slice(1) : missing;
+      document.getElementById("birth-date").textContent = calendarDate(patient.birthDate) || missing;
       document.getElementById("age").textContent = formatAge(patient.birthDate);
     }
 
@@ -162,16 +163,29 @@
       )[0];
     }
 
-    // Read valueQuantity and show the number with its recorded unit when available.
-    function formatQuantity(quantity) {
-      if (quantity?.value == null) return missing;
-      const unit = quantity.unit || quantity.code;
-      return quantity.value + (unit ? " " + unit : "");
+    // Use the familiar spelling for the blood pressure unit without converting it.
+    function displayUnit(quantity) {
+      const unit = quantity?.unit || quantity?.code || "";
+      return unit === "mm[Hg]" ? "mmHg" : unit;
     }
 
-    // Keep the source calendar date, even when the measurement includes a time zone.
+    // Format the displayed number without changing the value in the FHIR resource.
+    function formatQuantity(quantity, decimalPlaces) {
+      if (quantity?.value == null) return missing;
+      const unit = displayUnit(quantity);
+      const value = decimalPlaces === undefined ? quantity.value : quantity.value.toFixed(decimalPlaces);
+      return value + (unit ? " " + unit : "");
+    }
+
+    // Format the calendar date written in FHIR, preserving its day and any partial precision.
     function calendarDate(date) {
-      return date.split("T")[0];
+      if (!date) return "";
+      const sourceDate = date.split("T")[0];
+      const [year, month, day] = sourceDate.split("-");
+      if (!month) return year;
+      const monthName = new Intl.DateTimeFormat("en-US", { month: "long", timeZone: "UTC" })
+        .format(new Date(Date.UTC(2000, Number(month) - 1, 1)));
+      return day ? monthName + " " + Number(day) + ", " + year : monthName + " " + year;
     }
 
     // Prefer the two components of the latest panel. For standalone readings,
@@ -184,8 +198,8 @@
         : latest(observations, codes.diastolic);
       const upper = systolic?.valueQuantity;
       const lower = diastolic?.valueQuantity;
-      const upperUnit = upper?.unit || upper?.code;
-      const lowerUnit = lower?.unit || lower?.code;
+      const upperUnit = displayUnit(upper);
+      const lowerUnit = displayUnit(lower);
       let value = missing;
       if (upper?.value != null && lower?.value != null) {
         value = upperUnit === lowerUnit
@@ -210,7 +224,7 @@
     function showResults(observations) {
       for (const id of ["height", "hdl", "ldl"]) {
         const observation = latest(observations, codes[id]);
-        document.getElementById(id).textContent = formatQuantity(observation?.valueQuantity);
+        document.getElementById(id).textContent = formatQuantity(observation?.valueQuantity, 1);
         document.getElementById(id + "-date").textContent = calendarDate(resultDate(observation));
       }
       showPressure(observations);
@@ -222,7 +236,8 @@
       const names = Array.isArray(patient.name) ? patient.name.filter(Boolean) : [];
       const name = names.find(item => item.use === "official") || names[0];
       if (!name) return missing;
-      return name.text || [...(Array.isArray(name.given) ? name.given : []), name.family].join(" ").trim() || missing;
+      const parts = [name.prefix, name.given, name.family, name.suffix];
+      return name.text?.trim() || parts.flat().filter(Boolean).join(" ").trim() || missing;
     }
 
     // Calculate age only when FHIR birthDate includes the year, month and day.
@@ -238,4 +253,5 @@
   </script>
 </body>
 </html>
+
 
