@@ -10,6 +10,13 @@
     body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 40rem; line-height: 1.45; padding: 0 1rem; }
     section { margin-top: 1.5rem; }
     h2 { font-size: 1.1rem; margin-bottom: 0.3rem; }
+    #patient-heading { font-size: clamp(1.5rem, 5vw, 2rem); overflow-wrap: anywhere; }
+    .details { margin: 0; }
+    .details > div { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); gap: .5rem; padding: .5rem 0; }
+    .details > div + div { border-top: 1px solid #ddd; }
+    .details dt { font-weight: 650; }
+    .details dd { margin: 0; overflow-wrap: anywhere; }
+    .details small { display: block; }
     ul { margin: 0.2rem 0 0; padding-left: 1.2rem; }
     button, textarea { font: inherit; }
     textarea { width: 100%; min-height: 6rem; }
@@ -31,8 +38,14 @@
     </section>
 
     <section id="record" hidden>
-      <h2>Patient</h2>
-      <p id="identity"></p>
+      <section aria-labelledby="patient-heading">
+        <h2 id="patient-heading">Patient identity</h2>
+        <dl class="details" id="patient-details">
+          <div><dt>Gender</dt><dd id="gender"></dd></div>
+          <div><dt>Birth date</dt><dd id="birth-date"></dd></div>
+          <div><dt>Age</dt><dd id="age"></dd></div>
+        </dl>
+      </section>
 
       <h2>Problems</h2>
       <ul id="problems"></ul>
@@ -42,14 +55,36 @@
       <ul id="medications"></ul>
       <h2>Immunizations</h2>
       <ul id="immunizations"></ul>
-      <h2>Results</h2>
-      <ul id="results"></ul>
+      <section aria-labelledby="results-heading">
+        <h2 id="results-heading">Latest available results</h2>
+        <p id="results-error" class="error" hidden></p>
+        <dl class="details" id="latest-results">
+          <div><dt>Height</dt><dd><span id="height"></span><small id="height-date"></small></dd></div>
+          <div>
+            <dt>Blood pressure</dt>
+            <dd>
+              <div id="pressure-pair"><span id="pressure"></span><small id="pressure-date"></small></div>
+              <div id="pressure-separate" hidden>
+                <div><span id="systolic"></span><small id="systolic-date"></small></div>
+                <div><span id="diastolic"></span><small id="diastolic-date"></small></div>
+              </div>
+            </dd>
+          </div>
+          <div><dt>HDL</dt><dd><span id="hdl"></span><small id="hdl-date"></small></dd></div>
+          <div><dt>LDL</dt><dd><span id="ldl"></span><small id="ldl-date"></small></dd></div>
+        </dl>
+      </section>
+
+      <section id="other-results-section" aria-labelledby="other-results-heading" hidden>
+        <h2 id="other-results-heading">Other results</h2>
+        <ul id="results"></ul>
+      </section>
 
       <section>
         <h2>SMART Health Link</h2>
         <p class="muted">Creates a SMART Health Link and hosts the encrypted summary on the public SHL demo server so you can scan right away.</p>
-        <p><button id="share" type="button">Create health link</button></p>
-        <p id="share-status" class="muted"></p>
+        <p><button id="share" type="button" disabled>Create health link</button></p>
+        <p id="share-status" class="muted" role="status"></p>
         <textarea id="share-link" hidden readonly></textarea>
         <p id="qr" aria-label="QR code for the SMART Health Link"></p>
       </section>
@@ -60,6 +95,14 @@
     <p id="error" class="error" hidden></p>
   </main>
   <script>
+    const codes = {
+      height: "8302-2", pressure: "85354-9", systolic: "8480-6",
+      diastolic: "8462-4", hdl: "2085-9", ldl: "13457-7"
+    };
+    const missing = "Not recorded";
+    const retrievalError = "Unable to retrieve information";
+    const sharingBlocked = "The summary cannot be shared because some information could not be retrieved. Reload the page to try again.";
+
     var params = new URLSearchParams(location.search);
     var cameBackFromAuth = params.has("code") || params.has("error") || params.has("state");
     var summary = null;
@@ -88,7 +131,9 @@
     function loadSummary(client) {
       var id = client.patient.id;
       return Promise.all([
-        client.patient.read(),
+        Promise.resolve().then(() => client.patient.read())
+          .then(patient => patient?.resourceType === "Patient" ? patient : null)
+          .catch(() => null),
         search(client, "Condition", id),
         search(client, "AllergyIntolerance", id),
         search(client, "MedicationRequest", id),
@@ -108,36 +153,67 @@
     }
 
     function search(client, type, patientId) {
-      return client.request(type + "?patient=" + encodeURIComponent(patientId) + "&_count=20")
-        .then(function (bundle) {
-          return ((bundle && bundle.entry) || []).map(function (entry) { return entry.resource; }).filter(Boolean);
+      // Preserve the existing first-page search. This app does not follow Bundle next links.
+      if (!patientId) return Promise.resolve(null);
+      return Promise.resolve()
+        .then(() => client.request(type + "?patient=" + encodeURIComponent(patientId) + "&_count=20"))
+        .then(bundle => {
+          if (bundle?.resourceType !== "Bundle" || bundle.type !== "searchset") return null;
+          const entries = bundle.entry ?? [];
+          if (!Array.isArray(entries) || entries.some(entry => !entry?.resource)) return null;
+          const resources = entries.map(entry => entry.resource);
+          const hasError = resources.some(resource => resource.resourceType === "OperationOutcome"
+            && (resource.issue || []).some(issue => issue.severity === "error" || issue.severity === "fatal"));
+          if (hasError || resources.some(resource =>
+            resource.resourceType !== type && resource.resourceType !== "OperationOutcome"
+          )) return null;
+          return resources.filter(resource => resource.resourceType === type);
         })
-        .catch(function () { return []; });
+        .catch(() => null);
+    }
+
+    function canShare(data) {
+      return Boolean(data?.patient && [data.problems, data.allergies, data.medications,
+        data.immunizations, data.results].every(Array.isArray));
     }
 
     function showSummary(data) {
       document.getElementById("signed-out").hidden = true;
       document.getElementById("record").hidden = false;
-      var patient = data.patient;
-      document.getElementById("identity").textContent = [
-        formatName(patient),
-        patient.gender || "gender not recorded",
-        patient.birthDate || "birth date not recorded",
-        formatAge(patient.birthDate)
-      ].join(" · ");
+      const sharingReady = canShare(data);
+      document.getElementById("share").disabled = !sharingReady;
+      document.getElementById("share-status").textContent = sharingReady ? "" : sharingBlocked;
+      document.getElementById("patient-details").hidden = !data.patient;
+      if (data.patient) {
+        showIdentity(data.patient);
+      } else {
+        document.getElementById("patient-heading").textContent = retrievalError;
+      }
       fillList("problems", data.problems, function (item) { return codeText(item.code); });
       fillList("allergies", data.allergies, function (item) { return codeText(item.code); });
       fillList("medications", data.medications, medicationName);
       fillList("immunizations", data.immunizations, function (item) { return codeText(item.vaccineCode); });
-      fillList("results", data.results, resultLine);
+      const resultsFailed = data.results === null;
+      const resultsError = document.getElementById("results-error");
+      resultsError.hidden = !resultsFailed;
+      resultsError.textContent = resultsFailed ? retrievalError : "";
+      document.getElementById("latest-results").hidden = resultsFailed;
+      document.getElementById("other-results-section").hidden = true;
+      if (resultsFailed) return;
+      showResults(data.results);
+      const otherResults = data.results.filter(observation =>
+        !Object.values(codes).some(code => hasCode(observation, code))
+      );
+      document.getElementById("other-results-section").hidden = !otherResults.length;
+      fillList("results", otherResults, resultLine);
     }
 
     function fillList(id, items, label) {
       var list = document.getElementById(id);
       list.textContent = "";
-      if (!items.length) {
+      if (!items?.length) {
         var empty = document.createElement("li");
-        empty.textContent = "None recorded";
+        empty.textContent = items === null ? retrievalError : "None recorded";
         list.appendChild(empty);
         return;
       }
@@ -152,6 +228,7 @@
     // then put that short manifest URL in the link. Spec:
     // https://hl7.org/fhir/uv/smart-health-cards-and-links/links-specification.html
     async function createHealthLink(data) {
+      if (!canShare(data)) throw new Error(sharingBlocked);
       var status = document.getElementById("share-status");
       status.textContent = "Encrypting the summary…";
       var jose = await import("https://cdn.jsdelivr.net/npm/jose@4.15.5/+esm");
@@ -276,36 +353,129 @@
     }
 
     function resultLine(resource) {
-      var name = codeText(resource.code) || "Result";
-      var quantity = resource.valueQuantity;
-      if (quantity && quantity.value != null) {
-        return name + ": " + quantity.value + (quantity.unit ? " " + quantity.unit : "");
+      const name = codeText(resource.code) || "Result";
+      const quantity = resource.valueQuantity;
+      const value = quantity?.value != null ? formatQuantity(quantity) : resource.valueString || missing;
+      const date = calendarDate(resultDate(resource));
+      return name + ": " + value + (date ? " · " + date : "");
+    }
+
+    // Show the Patient resource's name, gender and birth date, plus calculated age.
+    function showIdentity(patient) {
+      document.getElementById("patient-heading").textContent = formatName(patient);
+      const gender = patient.gender;
+      document.getElementById("gender").textContent = gender ? gender[0].toUpperCase() + gender.slice(1) : missing;
+      document.getElementById("birth-date").textContent = calendarDate(patient.birthDate) || missing;
+      document.getElementById("age").textContent = formatAge(patient.birthDate);
+    }
+
+    // A coding identifies a measurement by its code and coding system.
+    function hasCode(item, code) {
+      return (item.code?.coding || []).some(coding => coding.system === "http://loinc.org" && coding.code === code);
+    }
+
+    // Prefer the measurement time and use the issued date when it is missing.
+    function resultDate(observation) {
+      return observation?.effectiveDateTime || observation?.issued || "";
+    }
+
+    // Pick the newest observation for this code. Undated results rank last.
+    function latest(observations, code) {
+      return observations.filter(observation => hasCode(observation, code)).sort((a, b) =>
+        Date.parse(resultDate(b) || "0000-01-01") - Date.parse(resultDate(a) || "0000-01-01")
+      )[0];
+    }
+
+    // Use the familiar spelling for the blood pressure unit without converting it.
+    function displayUnit(quantity) {
+      const unit = quantity?.unit || quantity?.code || "";
+      return unit === "mm[Hg]" ? "mmHg" : unit;
+    }
+
+    // Format the displayed number without changing the value in the FHIR resource.
+    function formatQuantity(quantity, decimalPlaces) {
+      if (typeof quantity?.value !== "number") return missing;
+      const unit = displayUnit(quantity);
+      const value = decimalPlaces === undefined ? quantity.value : quantity.value.toFixed(decimalPlaces);
+      return value + (unit ? " " + unit : "");
+    }
+
+    // Format the calendar date written in FHIR, preserving its day and any partial precision.
+    function calendarDate(date) {
+      if (!date) return "";
+      const sourceDate = date.split("T")[0];
+      const [year, month, day] = sourceDate.split("-");
+      if (!month) return year;
+      if (!/^(0[1-9]|1[0-2])$/.test(month)) return sourceDate;
+      const monthName = new Intl.DateTimeFormat("en-US", { month: "long", timeZone: "UTC" })
+        .format(new Date(Date.UTC(2000, Number(month) - 1, 1)));
+      return day ? monthName + " " + Number(day) + ", " + year : monthName + " " + year;
+    }
+
+    // Components of the same panel can be shown as a pair. Standalone readings
+    // have no confirmed link here, even when their timestamps match.
+    function showPressure(observations) {
+      const panel = latest(observations, codes.pressure);
+      const upper = panel?.component?.find(item => hasCode(item, codes.systolic))?.valueQuantity;
+      const lower = panel?.component?.find(item => hasCode(item, codes.diastolic))?.valueQuantity;
+      const paired = Number.isFinite(upper?.value) && Number.isFinite(lower?.value);
+      const panelDate = calendarDate(resultDate(panel));
+      const separate = ["systolic", "diastolic"].map((key, index) => {
+        const componentValue = index === 0 ? upper : lower;
+        if (Number.isFinite(componentValue?.value)) return { value: componentValue, date: panelDate };
+        const observation = latest(observations, codes[key]);
+        return { value: observation?.valueQuantity, date: calendarDate(resultDate(observation)) };
+      });
+      const showSeparate = !paired && separate.some(reading => Number.isFinite(reading.value?.value) || reading.date);
+      document.getElementById("pressure-pair").hidden = showSeparate;
+      document.getElementById("pressure-separate").hidden = !showSeparate;
+
+      let value = missing;
+      if (paired) {
+        value = displayUnit(upper) === displayUnit(lower)
+          ? upper.value + "/" + formatQuantity(lower)
+          : formatQuantity(upper) + " / " + formatQuantity(lower);
       }
-      if (resource.valueString) return name + ": " + resource.valueString;
-      return name;
+      document.getElementById("pressure").textContent = value;
+      document.getElementById("pressure-date").textContent = panelDate;
+      if (showSeparate) {
+        const [systolic, diastolic] = separate;
+        document.getElementById("systolic").textContent = "Systolic: " + formatQuantity(systolic.value);
+        document.getElementById("systolic-date").textContent = systolic.date;
+        document.getElementById("diastolic").textContent = "Diastolic: " + formatQuantity(diastolic.value);
+        document.getElementById("diastolic-date").textContent = diastolic.date;
+      }
     }
 
+    // Fill the four labeled rows with values and dates, or “Not recorded”.
+    function showResults(observations) {
+      for (const id of ["height", "hdl", "ldl"]) {
+        const observation = latest(observations, codes[id]);
+        document.getElementById(id).textContent = formatQuantity(observation?.valueQuantity, 1);
+        document.getElementById(id + "-date").textContent = calendarDate(resultDate(observation));
+      }
+      showPressure(observations);
+    }
+
+    // Use the official HumanName when available, even if given names are missing.
     function formatName(patient) {
-      var names = Array.isArray(patient.name) ? patient.name : [];
-      var name = names.filter(function (item) { return item.use === "official"; })[0] || names[0];
-      if (!name) return "Name not recorded";
-      if (name.text) return name.text;
-      var given = Array.isArray(name.given) ? name.given.join(" ") : "";
-      return (given + " " + (name.family || "")).trim() || "Name not recorded";
+      const names = Array.isArray(patient.name) ? patient.name.filter(Boolean) : [];
+      const name = names.find(item => item.use === "official") || names[0];
+      if (!name) return missing;
+      const parts = [name.prefix, name.given, name.family, name.suffix];
+      return name.text?.trim() || parts.flat().filter(Boolean).join(" ").trim() || missing;
     }
 
+    // Calculate age only when FHIR birthDate includes the year, month and day.
     function formatAge(birthDate) {
-      if (!birthDate) return "age not recorded";
-      var parts = birthDate.split("-");
-      var year = Number(parts[0]);
-      var month = Number(parts[1] || 1) - 1;
-      var day = Number(parts[2] || 1);
-      var today = new Date();
-      var age = today.getFullYear() - year;
-      if (today.getMonth() < month || (today.getMonth() === month && today.getDate() < day)) age -= 1;
-      return age + " years";
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(birthDate)) return missing;
+      const [year, month, day] = birthDate.split("-").map(Number);
+      const today = new Date();
+      const birthdayAhead = today.getMonth() + 1 < month
+        || (today.getMonth() + 1 === month && today.getDate() < day);
+      const age = today.getFullYear() - year - Number(birthdayAhead);
+      return age >= 0 ? age + (age === 1 ? " year" : " years") : missing;
     }
-
     function base64url(value) {
       var bytes = typeof value === "string" ? new TextEncoder().encode(value) : value;
       var binary = "";
