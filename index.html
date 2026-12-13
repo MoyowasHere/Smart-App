@@ -96,8 +96,8 @@
   </main>
   <script>
     const codes = {
-      height: "8302-2", pressure: "85354-9", systolic: "8480-6",
-      diastolic: "8462-4", hdl: "2085-9", ldl: "13457-7"
+      height: "8302-2", pressure: ["85354-9", "55284-4"], systolic: "8480-6",
+      diastolic: "8462-4", hdl: "2085-9", ldl: ["13457-7", "18262-6", "2089-1"]
     };
     const missing = "Not recorded";
     const retrievalError = "Unable to retrieve information";
@@ -370,8 +370,10 @@
     }
 
     // A coding identifies a measurement by its code and coding system.
-    function hasCode(item, code) {
-      return (item.code?.coding || []).some(coding => coding.system === "http://loinc.org" && coding.code === code);
+    function hasCode(item, codes) {
+      const acceptedCodes = [].concat(codes);
+      return (item.code?.coding || []).some(coding => acceptedCodes.includes(coding.code)
+        && coding.system === "http://loinc.org");
     }
 
     // Prefer the measurement time and use the issued date when it is missing.
@@ -379,11 +381,16 @@
       return observation?.effectiveDateTime || observation?.issued || "";
     }
 
-    // Pick the newest observation for this code. Undated results rank last.
-    function latest(observations, code) {
-      return observations.filter(observation => hasCode(observation, code)).sort((a, b) =>
-        Date.parse(resultDate(b) || "0000-01-01") - Date.parse(resultDate(a) || "0000-01-01")
-      )[0];
+    function resultTime(observation) {
+      const time = Date.parse(resultDate(observation));
+      return Number.isFinite(time) ? time : -Infinity;
+    }
+
+    // Select from numeric measurements when the row requires an actual reading.
+    function latest(observations, codes, requireValue = false) {
+      return observations.filter(observation => hasCode(observation, codes)
+        && (!requireValue || Number.isFinite(observation.valueQuantity?.value)))
+        .sort((a, b) => resultTime(b) - resultTime(a))[0];
     }
 
     // Use the familiar spelling for the blood pressure unit without converting it.
@@ -418,13 +425,16 @@
       const panel = latest(observations, codes.pressure);
       const upper = panel?.component?.find(item => hasCode(item, codes.systolic))?.valueQuantity;
       const lower = panel?.component?.find(item => hasCode(item, codes.diastolic))?.valueQuantity;
-      const paired = Number.isFinite(upper?.value) && Number.isFinite(lower?.value);
+      const standalone = ["systolic", "diastolic"].map(key => latest(observations, codes[key], true));
+      const paired = !standalone.some(Boolean)
+        && Number.isFinite(upper?.value) && Number.isFinite(lower?.value);
       const panelDate = calendarDate(resultDate(panel));
-      const separate = ["systolic", "diastolic"].map((key, index) => {
+      const separate = standalone.map((observation, index) => {
+        if (observation) {
+          return { value: observation.valueQuantity, date: calendarDate(resultDate(observation)) };
+        }
         const componentValue = index === 0 ? upper : lower;
-        if (Number.isFinite(componentValue?.value)) return { value: componentValue, date: panelDate };
-        const observation = latest(observations, codes[key]);
-        return { value: observation?.valueQuantity, date: calendarDate(resultDate(observation)) };
+        return Number.isFinite(componentValue?.value) ? { value: componentValue, date: panelDate } : {};
       });
       const showSeparate = !paired && separate.some(reading => Number.isFinite(reading.value?.value) || reading.date);
       document.getElementById("pressure-pair").hidden = showSeparate;
@@ -441,16 +451,16 @@
       if (showSeparate) {
         const [systolic, diastolic] = separate;
         document.getElementById("systolic").textContent = "Systolic: " + formatQuantity(systolic.value);
-        document.getElementById("systolic-date").textContent = systolic.date;
+        document.getElementById("systolic-date").textContent = systolic.date || "";
         document.getElementById("diastolic").textContent = "Diastolic: " + formatQuantity(diastolic.value);
-        document.getElementById("diastolic-date").textContent = diastolic.date;
+        document.getElementById("diastolic-date").textContent = diastolic.date || "";
       }
     }
 
     // Fill the four labeled rows with values and dates, or “Not recorded”.
     function showResults(observations) {
       for (const id of ["height", "hdl", "ldl"]) {
-        const observation = latest(observations, codes[id]);
+        const observation = latest(observations, codes[id], id === "ldl");
         document.getElementById(id).textContent = formatQuantity(observation?.valueQuantity, 1);
         document.getElementById(id + "-date").textContent = calendarDate(resultDate(observation));
       }
